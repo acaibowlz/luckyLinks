@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import random
@@ -6,7 +7,7 @@ import sys
 import psycopg
 from dotenv import load_dotenv
 from telegram import Update
-from telegram.constants import ParseMode
+from telegram.constants import MessageLimit, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -31,12 +32,6 @@ CREATE TABLE IF NOT EXISTS links (
     link TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS links_user_id_idx ON links (user_id);
-CREATE TABLE IF NOT EXISTS logs (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    level TEXT NOT NULL,
-    message TEXT NOT NULL,
-    timestamp TIMESTAMPTZ NOT NULL DEFAULT now()
-);
 """
 
 
@@ -55,28 +50,25 @@ def get_status(db, user_id):
 
 
 ### Logging Setup ###
-class MyLogger(logging.Logger):
-    def __init__(self, name: str) -> None:
-        super().__init__(name)
+class JsonFormatter(logging.Formatter):
+    """One JSON object per line, so Railway reads the level and keeps tracebacks in one entry."""
 
-    def info(self, msg, db, *args, **kwargs):
-        super().info(msg, *args, **kwargs)
-        db.execute("INSERT INTO logs (level, message) VALUES ('INFO', %s)", (msg,))
+    LEVELS = {"WARNING": "warn", "CRITICAL": "error"}  # Railway's names, where they differ
 
-    def error(self, msg, db, *args, **kwargs):
-        super().error(msg, *args, **kwargs)
-        db.execute("INSERT INTO logs (level, message) VALUES ('ERROR', %s)", (msg,))
+    def format(self, record):
+        level = self.LEVELS.get(record.levelname, record.levelname.lower())
+        return json.dumps({"level": level, "message": super().format(record)}, ensure_ascii=False)
 
 
-logger = MyLogger(__name__)
+# On the root logger, so warnings and errors from libraries are formatted too.
+stream_handler = logging.StreamHandler(stream=sys.stdout)
+stream_handler.setFormatter(JsonFormatter())
+logging.basicConfig(level=logging.WARNING, handlers=[stream_handler])
+
+logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-formatter = logging.Formatter("%(levelname)s - %(message)s")
-stream_handler = logging.StreamHandler(stream=sys.stdout)
-stream_handler.setLevel(logging.INFO)
-stream_handler.setFormatter(formatter)
-logger.addHandler(stream_handler)
-
+# Keep at WARNING or above: httpx's INFO lines include the bot token.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
@@ -114,7 +106,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if result.rowcount == 0:
             await update.effective_message.reply_text("You already joined LUCKY LINKS.")
             return
-        logger.info(f"New user joined (user id: {user_id})", db)
+        logger.info(f"New user joined (user id: {user_id})")
 
     await update.effective_message.reply_text("Welcome to LUCKY LINKS. Please use /verify <password> to proceed.")
     await context.bot.send_message(
@@ -142,11 +134,11 @@ async def verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         if password != PASSWORD:
             await handle_invalid_attempt(update, "failed_verification", context)
-            logger.info(f"Invalid verification occurred (user id: {user_id})", db)
+            logger.info(f"Invalid verification occurred (user id: {user_id})")
             return
 
         db.execute("UPDATE users SET status = 'verified' WHERE user_id = %s", (user_id,))
-        logger.info(f"User verified (user id: {user_id})", db)
+        logger.info(f"User verified (user id: {user_id})")
 
     await update.effective_message.reply_text("Verification successful!")
 
@@ -168,7 +160,7 @@ async def new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.effective_message.reply_text("Please provide a link.")
             return
         db.execute("INSERT INTO links (user_id, link) VALUES (%s, %s)", (user_id, link))
-        logger.info(f"Link added: {link} (user id: {user_id})", db)
+        logger.info(f"Link added: {link} (user id: {user_id})")
 
     await update.effective_message.reply_text("Link added successfully.")
 
@@ -195,7 +187,7 @@ async def delete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
         if result.rowcount > 0:
-            logger.info(f"Link deleted: {link} (user id: {user_id})", db)
+            logger.info(f"Link deleted: {link} (user id: {user_id})")
             await update.effective_message.reply_text("Link deleted successfully.")
         else:
             await update.effective_message.reply_text("Link not found.")
@@ -219,7 +211,7 @@ async def lucky(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
         link = row[0]
-        logger.info(f"Lucky link: {link} (user id: {user_id})", db)
+        logger.info(f"Lucky link: {link} (user id: {user_id})")
 
     await update.effective_message.reply_text(link)
 
@@ -244,7 +236,7 @@ async def dedup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             (user_id,),
         ).rowcount
         remaining = db.execute("SELECT count(*) FROM links WHERE user_id = %s", (user_id,)).fetchone()[0]
-        logger.info(f"Dedup: {deleted} entries deleted, current count={remaining} (user id: {user_id})", db)
+        logger.info(f"Dedup: {deleted} entries deleted, current count={remaining} (user id: {user_id})")
 
     await update.effective_message.reply_text(f"Deleted duplicates: {deleted}. Remaining links: {remaining}.")
 
@@ -273,10 +265,15 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.effective_message.reply_text("No matching links found.")
             return
         else:
-            message = "*These links are FEELING LUCKY:* \n\n"
+            # Plain text: Markdown would choke on the underscores in URLs.
+            message = "These links are FEELING LUCKY:\n\n"
             for (link,) in results:
-                message += f"• {link}\n"
-            await update.effective_message.reply_text(text=message, parse_mode=ParseMode.MARKDOWN)
+                line = f"• {link}\n"
+                if len(message) + len(line) > MessageLimit.MAX_TEXT_LENGTH:
+                    await update.effective_message.reply_text(message)
+                    message = ""
+                message += line
+            await update.effective_message.reply_text(message)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -324,8 +321,7 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         error_message = f"🚨 *Bot Error Alert* 🚨\n\n*Exception :* `{context.error}`\n"
 
     await context.bot.send_message(chat_id=DEVELOPER_CHAT_ID, text=error_message, parse_mode=ParseMode.MARKDOWN)
-    with db_connection() as db:
-        logger.error(f"{context.error}", db)
+    logger.error(f"{context.error}", exc_info=context.error)
 
 
 def main():

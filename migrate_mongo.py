@@ -18,14 +18,13 @@ from bot import DATABASE_URL, SCHEMA
 TABLES = {
     "users": ("user_id", "status"),
     "links": ("user_id", "link"),
-    "logs": ("level", "message", "timestamp"),
 }
 
 
 def main():
     commit = "--commit" in sys.argv
     mongo = MongoClient(os.environ["MONGO_URL"], tz_aware=True, serverSelectionTimeoutMS=60000)["data"]
-    extra = set(mongo.list_collection_names()) - set(TABLES)
+    extra = set(mongo.list_collection_names()) - set(TABLES) - {"logs"}  # logs live in Railway only
     if extra:
         sys.exit(f"Unexpected collections, not copying: {extra}")
 
