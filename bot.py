@@ -1,13 +1,10 @@
 import logging
 import os
 import random
-import re
 import sys
-from contextlib import contextmanager
-from datetime import datetime, timezone
 
+import psycopg
 from dotenv import load_dotenv
-from pymongo import MongoClient
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
@@ -17,21 +14,44 @@ from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, Messa
 load_dotenv()
 
 TG_TOKEN = os.getenv("TG_TOKEN")
-MONGO_URL = os.getenv("MONGO_URL")
+DATABASE_URL = os.getenv("DATABASE_URL")
 PASSWORD = os.getenv("PASSWORD")
 DEVELOPER_CHAT_ID = os.getenv("DEVELOPER_CHAT_ID")
 
 
-### Mongo Setup ###
-@contextmanager
-def mongo_connection():
-    """Context manager for handling MongoDB connections."""
-    client = MongoClient(MONGO_URL, maxPoolSize=10, minPoolSize=1)
-    try:
-        database = client["data"]
-        yield database
-    finally:
-        client.close()
+### Postgres Setup ###
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id BIGINT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'unverified'
+);
+CREATE TABLE IF NOT EXISTS links (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users (user_id),
+    link TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS links_user_id_idx ON links (user_id);
+CREATE TABLE IF NOT EXISTS logs (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    level TEXT NOT NULL,
+    message TEXT NOT NULL,
+    timestamp TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+
+def db_connection():
+    """Open a connection, closed on leaving the `with` block.
+
+    Autocommit, so a failed Telegram reply doesn't roll back the write before it.
+    """
+    return psycopg.connect(DATABASE_URL, autocommit=True)
+
+
+def get_status(db, user_id):
+    """Return the user's status, or None if they haven't started the bot."""
+    row = db.execute("SELECT status FROM users WHERE user_id = %s", (user_id,)).fetchone()
+    return row[0] if row else None
 
 
 ### Logging Setup ###
@@ -41,11 +61,11 @@ class MyLogger(logging.Logger):
 
     def info(self, msg, db, *args, **kwargs):
         super().info(msg, *args, **kwargs)
-        db.logs.insert_one({"level": "INFO", "message": msg, "timestamp": datetime.now(timezone.utc)})
+        db.execute("INSERT INTO logs (level, message) VALUES ('INFO', %s)", (msg,))
 
     def error(self, msg, db, *args, **kwargs):
         super().error(msg, *args, **kwargs)
-        db.logs.insert_one({"level": "ERROR", "message": msg, "timestamp": datetime.now(timezone.utc)})
+        db.execute("INSERT INTO logs (level, message) VALUES ('ERROR', %s)", (msg,))
 
 
 logger = MyLogger(__name__)
@@ -89,12 +109,11 @@ async def handle_invalid_attempt(update: Update, attempt_type: str, context: Con
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
 
-    with mongo_connection() as db:
-        users = db.users
-        if users.find_one({"user_id": user_id}):
+    with db_connection() as db:
+        result = db.execute("INSERT INTO users (user_id) VALUES (%s) ON CONFLICT DO NOTHING", (user_id,))
+        if result.rowcount == 0:
             await update.effective_message.reply_text("You already joined LUCKY LINKS.")
             return
-        users.insert_one({"user_id": user_id, "status": "unverified"})
         logger.info(f"New user joined (user id: {user_id})", db)
 
     await update.effective_message.reply_text("Welcome to LUCKY LINKS. Please use /verify <password> to proceed.")
@@ -108,13 +127,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
 
-    with mongo_connection() as db:
-        users = db.users
-        user = users.find_one({"user_id": user_id})
-        if not user:
+    with db_connection() as db:
+        status = get_status(db, user_id)
+        if status is None:
             await handle_invalid_attempt(update, "not_started")
             return
-        if user.get("status") == "verified":
+        if status == "verified":
             await update.effective_message.reply_text("You are already verified!")
             return
 
@@ -124,10 +142,10 @@ async def verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         if password != PASSWORD:
             await handle_invalid_attempt(update, "failed_verification", context)
-            logger.info(f"Invalid verification occurred (user id: {user_id})")
+            logger.info(f"Invalid verification occurred (user id: {user_id})", db)
             return
 
-        users.update_one({"user_id": user_id}, {"$set": {"status": "verified"}})
+        db.execute("UPDATE users SET status = 'verified' WHERE user_id = %s", (user_id,))
         logger.info(f"User verified (user id: {user_id})", db)
 
     await update.effective_message.reply_text("Verification successful!")
@@ -136,13 +154,12 @@ async def verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
 
-    with mongo_connection() as db:
-        users = db.users
-        user = users.find_one({"user_id": user_id})
-        if not user:
+    with db_connection() as db:
+        status = get_status(db, user_id)
+        if status is None:
             await handle_invalid_attempt(update, "not_started")
             return
-        if user.get("status") != "verified":
+        if status != "verified":
             await handle_invalid_attempt(update, "not_verified", context)
             return
 
@@ -150,8 +167,7 @@ async def new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if link is None:
             await update.effective_message.reply_text("Please provide a link.")
             return
-        links = db.links
-        links.insert_one({"user_id": user_id, "link": link})
+        db.execute("INSERT INTO links (user_id, link) VALUES (%s, %s)", (user_id, link))
         logger.info(f"Link added: {link} (user id: {user_id})", db)
 
     await update.effective_message.reply_text("Link added successfully.")
@@ -160,13 +176,12 @@ async def new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def delete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
 
-    with mongo_connection() as db:
-        users = db.users
-        user = users.find_one({"user_id": user_id})
-        if not user:
+    with db_connection() as db:
+        status = get_status(db, user_id)
+        if status is None:
             await handle_invalid_attempt(update, "not_started")
             return
-        if user.get("status") != "verified":
+        if status != "verified":
             await handle_invalid_attempt(update, "not_verified", context)
             return
 
@@ -174,10 +189,12 @@ async def delete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if link is None:
             await update.effective_message.reply_text("Please provide a link.")
             return
-        entries = db.links
-        result = entries.delete_one({"user_id": user_id, "link": link})
+        result = db.execute(
+            "DELETE FROM links WHERE id = (SELECT min(id) FROM links WHERE user_id = %s AND link = %s)",
+            (user_id, link),
+        )
 
-        if result.deleted_count > 0:
+        if result.rowcount > 0:
             logger.info(f"Link deleted: {link} (user id: {user_id})", db)
             await update.effective_message.reply_text("Link deleted successfully.")
         else:
@@ -187,24 +204,21 @@ async def delete(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def lucky(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
 
-    with mongo_connection() as db:
-        users = db.users
-        user = users.find_one({"user_id": user_id})
-        if not user:
+    with db_connection() as db:
+        status = get_status(db, user_id)
+        if status is None:
             await handle_invalid_attempt(update, "not_started")
             return
-        if user.get("status") != "verified":
+        if status != "verified":
             await handle_invalid_attempt(update, "not_verified", context)
             return
 
-        entries = db.links
-        count = entries.count_documents({"user_id": user_id})
-        if count == 0:
+        row = db.execute("SELECT link FROM links WHERE user_id = %s ORDER BY random() LIMIT 1", (user_id,)).fetchone()
+        if row is None:
             await update.effective_message.reply_text("You have no links saved.")
             return
 
-        random_index = random.randint(0, count - 1)
-        link = entries.find({"user_id": user_id}).skip(random_index).limit(1).next()["link"]
+        link = row[0]
         logger.info(f"Lucky link: {link} (user id: {user_id})", db)
 
     await update.effective_message.reply_text(link)
@@ -213,37 +227,23 @@ async def lucky(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def dedup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
 
-    with mongo_connection() as db:
-        users = db.users
-        user = users.find_one({"user_id": user_id})
-        if not user:
+    with db_connection() as db:
+        status = get_status(db, user_id)
+        if status is None:
             await handle_invalid_attempt(update, "not_started")
             return
-        if user.get("status") != "verified":
+        if status != "verified":
             await handle_invalid_attempt(update, "not_verified", context)
             return
 
-        entries = db.links
-        pipeline = [
-            {"$match": {"user_id": user_id}},
-            {
-                "$group": {
-                    "_id": "$link",
-                    "count": {"$sum": 1},
-                    "doc_ids": {"$push": "$_id"},
-                }
-            },
-            {"$match": {"count": {"$gt": 1}}},
-        ]
-        duplicates = entries.aggregate(pipeline)
-        deleted = 0
-        for dup in duplicates:
-            doc_ids = dup["doc_ids"]
-            ids_to_remove = doc_ids[1:]
-            if ids_to_remove:
-                result = entries.delete_many({"_id": {"$in": ids_to_remove}})
-                deleted += result.deleted_count
-        remaining = entries.count_documents({"user_id": user_id})
+        deleted = db.execute(
+            """
+            DELETE FROM links a USING links b
+            WHERE a.user_id = %s AND b.user_id = a.user_id AND b.link = a.link AND b.id < a.id
+            """,
+            (user_id,),
+        ).rowcount
+        remaining = db.execute("SELECT count(*) FROM links WHERE user_id = %s", (user_id,)).fetchone()[0]
         logger.info(f"Dedup: {deleted} entries deleted, current count={remaining} (user id: {user_id})", db)
 
     await update.effective_message.reply_text(f"Deleted duplicates: {deleted}. Remaining links: {remaining}.")
@@ -252,13 +252,12 @@ async def dedup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
 
-    with mongo_connection() as db:
-        users = db.users
-        user = users.find_one({"user_id": user_id})
-        if not user:
+    with db_connection() as db:
+        status = get_status(db, user_id)
+        if status is None:
             await handle_invalid_attempt(update, "not_started")
             return
-        if user.get("status") != "verified":
+        if status != "verified":
             await handle_invalid_attempt(update, "not_verified", context)
             return
 
@@ -267,17 +266,16 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.effective_message.reply_text("Please provide a keyword to search.")
             return
 
-        entries = db.links
-        regex_pattern = re.compile(search_term, re.IGNORECASE)
-        count = entries.count_documents({"user_id": user_id, "link": {"$regex": regex_pattern}})
-        if count == 0:
+        results = db.execute(
+            "SELECT link FROM links WHERE user_id = %s AND link ~* %s ORDER BY id", (user_id, search_term)
+        ).fetchall()
+        if not results:
             await update.effective_message.reply_text("No matching links found.")
             return
         else:
             message = "*These links are FEELING LUCKY:* \n\n"
-            results = entries.find({"user_id": user_id, "link": {"$regex": regex_pattern}})
-            for doc in results:
-                message += f"• {doc['link']}\n"
+            for (link,) in results:
+                message += f"• {link}\n"
             await update.effective_message.reply_text(text=message, parse_mode=ParseMode.MARKDOWN)
 
 
@@ -326,11 +324,14 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         error_message = f"🚨 *Bot Error Alert* 🚨\n\n*Exception :* `{context.error}`\n"
 
     await context.bot.send_message(chat_id=DEVELOPER_CHAT_ID, text=error_message, parse_mode=ParseMode.MARKDOWN)
-    with mongo_connection() as db:
+    with db_connection() as db:
         logger.error(f"{context.error}", db)
 
 
 def main():
+    with db_connection() as db:
+        db.execute(SCHEMA)
+
     app = ApplicationBuilder().token(TG_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("verify", verify))
