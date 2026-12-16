@@ -305,6 +305,9 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Log first: the alert below fails too when Telegram is unreachable.
+    logger.error(f"{context.error}", exc_info=context.error)
+
     if update and update.effective_message:
         user_id = update.effective_user.id
         first_name = update.effective_user.first_name
@@ -320,8 +323,10 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     else:
         error_message = f"🚨 *Bot Error Alert* 🚨\n\n*Exception :* `{context.error}`\n"
 
-    await context.bot.send_message(chat_id=DEVELOPER_CHAT_ID, text=error_message, parse_mode=ParseMode.MARKDOWN)
-    logger.error(f"{context.error}", exc_info=context.error)
+    try:
+        await context.bot.send_message(chat_id=DEVELOPER_CHAT_ID, text=error_message, parse_mode=ParseMode.MARKDOWN)
+    except TelegramError as e:
+        logger.warning(f"Failed to send error alert: {e}")
 
 
 def main():
